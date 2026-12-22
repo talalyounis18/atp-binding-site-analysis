@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+*.egg-info/
+
+# Large generated artifacts
+*.pkl
+outputs/*.pkl
+
+# Model weights / third-party predictor
+e2eatp/
+*.pt
+torch_hub/
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
