@@ -1,3 +1,14 @@
+"""Embed human kinase sequences with ESM-2, pool them into per-protein vectors, and ask
+whether the resulting space organises itself by kinase family.
+
+Writes to <output_dir>: the unpooled per-residue embeddings (embeddings.pkl, consumed by
+the E2EATP predictor in step 2), the mean- and max-pooled vectors, four t-SNE figures and
+a per-family silhouette table for each pooling regime.
+
+Usage:
+    python esm_model.py <fasta file> <output_dir> <protein family datafile>
+"""
+
 import torch
 import numpy as np
 import esm
@@ -10,308 +21,174 @@ import sys
 import pickle
 import os
 
-class ESM_model(object):
 
-    def __init__(self, fasta, output, meta):
+class KinaseEmbedder:
 
-        #Ini
-        self.fasta_file = fasta
+    def __init__(self, fasta_path, output_dir, family_path):
+        self.fasta_path = fasta_path
+        self.output_dir = output_dir
+        self.family_path = family_path
 
-        self.output_dir = output
+    def load_fasta(self, fasta_path):
+        """Parse a FASTA file into a list of (uniprot_accession, sequence) tuples.
 
-        self.meta_data = meta
+        UniProt headers look like sp|P41240|CSK_HUMAN, so the accession is the middle
+        pipe-delimited field."""
 
-    def load_fasta(self, fasta):
+        sequences = []
 
-        """This function takes in a fasta file as input and extracts the UniProt protein
-        ID and sequence from each entry in the file, and then returns as output a list of tuples
-        where the first entry of each tuple is the protein ID and the second entry is the corresponding
-        sequence"""
+        with open(fasta_path) as handle:
+            for record in SeqIO.parse(handle, "fasta"):
+                accession = record.id.split('|')[1]
+                sequence = record.seq
+                entry = (accession, sequence)
+                sequences.append(entry)
 
-        #Initialize a list of tuples
-        protein_list = []
+        return sequences
 
-        #Load in protein data and create a tuple (id, seq.) for each protein in FASTA
+    def embed_sequences(self, sequences):
+        """Embed each sequence with ESM-2 and return {accession: per-residue embedding}.
 
-        with open(fasta) as handle:
+        Values are layer-33 tensors of shape (1, L, 1280) — one 1280-dimensional vector per
+        residue, which is the shape the E2EATP CNN head expects."""
 
-            for prot in SeqIO.parse(handle, "fasta"):
-
-                #Extract only the protein ID from the description
-
-                protein_id = prot.id.split('|')[1]
-
-                protein_seq = prot.seq
-
-                protein = (protein_id, protein_seq)
-
-                protein_list.append(protein)
-
-        return protein_list
-
-    def get_vectors(self, list_tuples_protId_seq):
-
-        """This function takes in as input the list of tuples from load_fasta and returns
-        a dictionary with the UniProt protein ids as the keys and their associated representation
-        vectors from the ESM model as the values"""
-
-        #Initialzie dictionary
-
-        prot_embeddings = {}
-
-        # Load ESM-2 model
+        embeddings = {}
 
         model, alphabet = esm.pretrained.esm2_t33_650M_UR50D()
-
         batch_converter = alphabet.get_batch_converter()
+        model.eval()  # disables dropout, for deterministic results
 
-        #Disables dropout for deterministic results
+        for entry in sequences:
+            accession = entry[0]
+            sequence = entry[1]
 
-        model.eval()  # disables dropout for deterministic results
+            _, _, tokens = batch_converter([entry])
 
-        for prot in list_tuples_protId_seq:
-
-            protID = prot[0]
-
-            protSeq = prot[1]
-
-            #Extract the name of the protein (id) via batch_label, the seq. as a string via batch_str, and
-            #a tensor object of token numbers
-
-            batch_label, batch_str, batch_tokens = batch_converter([prot])
-
-            #Count tokens for the protein and get rid of any paddings (none in this case) to get protein length
-
-            batch_len = (batch_tokens != alphabet.padding_idx).sum(1)
-
-            #Extract per-residue representations (on CPU) for the protein
+            # Token count excluding padding: the sequence length plus the BOS and EOS tokens
+            token_count = (tokens != alphabet.padding_idx).sum(1)
 
             with torch.no_grad():
+                model_output = model(tokens, repr_layers=[33])
+                token_embeddings = model_output["representations"][33]
 
-                results = model(batch_tokens, repr_layers=[33])
+                # Drop the leading BOS and trailing EOS tokens so that row i is residue i
+                residue_embeddings = token_embeddings[:, 1:(token_count - 1)]
 
-                full_embedding = results["representations"][33]
+                embeddings[accession] = residue_embeddings
 
-                #Slice the embeddings vector to remove the start/stop embeddings to obtain the desired
-                #protein per-residue representation
+        return embeddings
 
-                processed_embedding = full_embedding[:, 1:(batch_len - 1)]
+    def pool_embeddings(self, embeddings, method):
+        """Collapse each per-residue matrix into a single protein-level vector.
 
-                #Add the processed embeddings vector to the embeddings dictionary for the current protein
+        Pass 'mean' for mean pooling; any other value gives max pooling, which keeps the
+        strongest activation per feature instead of averaging across residues."""
 
-                prot_embeddings[protID] = processed_embedding
+        pooled = {}
 
-        return prot_embeddings
+        if method == 'mean':
+            for accession in embeddings:
+                residue_matrix = np.array(embeddings[accession])
+                mean_vector = np.mean(residue_matrix, axis=1)
+                pooled[accession] = mean_vector
 
-    def pool_representations(self, dict_protId_embedding, mean_max_param):
-
-        """This function takes in as input the dictionary of per token vectors
-         and a string parameter denoting the pooling regime (‘mean’ or ‘max')
-         and outputs a dictionary with the UniProt protein ids as keys and the
-         pooled embedding vectors (as a numpy object) as the values"""
-
-        #Initialize the pool_dict
-
-        pool_dict = {}
-
-        if mean_max_param == 'mean':
-
-            for prot in dict_protId_embedding:
-
-                #Convert the tensor object to a NumPy array
-
-                embeddings_array = np.array(dict_protId_embedding[prot])
-
-                #Calculate the mean vector across all the per-residue embeddings
-
-                mean_embedding = np.mean(embeddings_array, axis = 1)
-
-                #Add the mean vector to the embedding dict.
-
-                pool_dict[prot] = mean_embedding
-
-            return pool_dict
+            return pooled
 
         else:
+            for accession in embeddings:
+                residue_matrix = np.array(embeddings[accession])
+                max_vector = np.max(residue_matrix, axis=1)
+                pooled[accession] = max_vector
 
-            for prot in dict_protId_embedding:
+        return pooled
 
-                #Convert the tensor object to a NumPy array
+    def calculate_silhouette_scores(self, family_path, pooled_embeddings):
+        """Score how well each family occupies its own region of the pooled embedding space.
 
-                embeddings_array = np.array(dict_protId_embedding[prot])
+        Each family is scored one-vs-rest: members get label 1 and every other kinase gets
+        label 0, so a family clustered on its own scores high and one scattered among the
+        others scores near zero or below. Returns a (family, silhouette_score) dataframe."""
 
-                #Calculate the max embedding vector by storing the max value for each feature across all residues
+        family_table = pd.read_csv(family_path)
 
-                max_embedding = np.max(embeddings_array, axis = 1)
-
-                #Add the max_vector to the embedding dict.
-
-                pool_dict[prot] = max_embedding
-
-        return pool_dict
-
-    def calculate_silhouette_score (self, family_data_file, pooled_vectors_dict):
-
-        """This function takes in the protein family metadata file and a pooled vector dictionary,
-        calculates the silhouette score for each family, and returns a dataframe with
-         the family name and corresponding score per row. """
-
-        #Load the family data file
-
-        protein_data = pd.read_csv(family_data_file)
-
-        #Create a protein -> family look-up dictionary and build up a set of all the families in the file
-
-        family_lookup = {}
-
-        families = set()
-
-        #Intialize a scores dictionary
-
+        families_by_accession = {}
+        all_families = set()
         scores = {}
 
-        for _, row in protein_data.iterrows():
+        for _, row in family_table.iterrows():
+            accession = row["protid"]
+            family = row["family"]
+            all_families.add(family)
 
-            prot_id = row["protid"]
-
-            prot_family = row["family"]
-
-            families.add(prot_family)
-
-            #If this is the first time prot_id is seen, initialize the list
-
-            if prot_id not in family_lookup:
-
-                family_lookup[prot_id] = [prot_family]
-
-            #Protein is part of multiple families, so add the additional family to the list for that protein
-
+            # A few kinases carry two family labels, so accumulate a list per protein
+            if accession not in families_by_accession:
+                families_by_accession[accession] = [family]
             else:
+                families_by_accession[accession].append(family)
 
-                family_lookup[prot_id].append(prot_family)
+        # Row i of vectors is the pooled embedding for accessions[i]; the two stay parallel
+        accessions = list(pooled_embeddings.keys())
+        vectors = np.vstack([pooled_embeddings[a] for a in accessions])
 
-        #Create an array for all the protein ids and an array for all the corresponding representations (samples)
+        for family in all_families:
+            is_member = []
 
-        prot_ids = list(pooled_vectors_dict.keys())
+            for accession in accessions:
+                own_families = families_by_accession[accession]
 
-        samples = np.vstack([pooled_vectors_dict[p] for p in prot_ids])
-
-
-        #Calcualte the silhouette score for each family by iterating over the family set
-        #For each family, create a labels array where labels[i] = 1 if the protein for
-        #samples[i] is in the current family
-
-        for family in families:
-
-            #Initialzie a labels vector
-
-            labels = []
-
-            #For each protein, extract the families it is a part of
-
-            for prot in prot_ids:
-
-                family_list = family_lookup[prot]
-
-                #If the protein belongs to the current family, add a 1 as the corresponding label
-
-                if family in family_list:
-
-                    labels.append(1)
-
+                if family in own_families:
+                    is_member.append(1)
                 else:
+                    is_member.append(0)
 
-                    labels.append(0)
-
-            labels_array = np.array(labels)
-
-            score = silhouette_score(samples, labels_array)
-
+            labels = np.array(is_member)
+            score = silhouette_score(vectors, labels)
             scores[family] = score
 
-        #Create a DataFrame for the silhouette scores
+        scores_table = pd.DataFrame(list(scores.items()),
+                                    columns=["family", "silhouette_score"])
 
-        results = pd.DataFrame(list(scores.items()), columns=["family", "silhouette_score"])
-
-        return results
+        return scores_table
 
 
 def main():
-
     if len(sys.argv) != 4:
-
         print("Usage: python esm_model.py <fasta file> <output_dir> <protein family datafile>")
-
         return
 
-    # Load fasta file
-
-    fasta_file = sys.argv[1]
-
-    #Load output directory
-
+    fasta_path = sys.argv[1]
     output_dir = sys.argv[2]
-
-    #Load protein family data file
-
-    protein_family = sys.argv[3]
-
-    #Make sure the output folder exists
+    family_path = sys.argv[3]
 
     os.makedirs(output_dir, exist_ok=True)
 
-    #Create an instance of the ESM_model class
+    embedder = KinaseEmbedder(fasta_path, output_dir, family_path)
+    sequences = embedder.load_fasta(fasta_path)
 
-    esm = ESM_model(fasta_file, output_dir, protein_family)
-
-    #Load the fasta_file
-
-    proteins = esm.load_fasta(fasta_file)
-
-    #Run the proteins from load_fasta through get_vectors
-
-    embedding_dict = esm.get_vectors(proteins)
-
-    #Save the embeddings dictionary to <output_dir>/embeddings.pkl
+    # Running ESM-2 is by far the expensive step, so the unpooled embeddings are cached to
+    # disk for the per-residue prediction stage to reuse
+    residue_embeddings = embedder.embed_sequences(sequences)
 
     with open(os.path.join(output_dir, "embeddings.pkl"), "wb") as f:
+        pickle.dump(residue_embeddings, f)
 
-        pickle.dump(embedding_dict, f)
-
-    #Perform mean pooling
-
-    mean_pooled = esm.pool_representations(embedding_dict, 'mean')
-
-    #Save the mean pooling dict to <output_dir>/meanPooled_embeddings.pkl
+    mean_pooled = embedder.pool_embeddings(residue_embeddings, 'mean')
 
     with open(os.path.join(output_dir, "meanPooled_embeddings.pkl"), "wb") as f:
-
         pickle.dump(mean_pooled, f)
 
-    #Perform max pooling
-
-    max_pooled = esm.pool_representations(embedding_dict, 'max')
-
-    # Save the max pooling dict to <output_dir>/maxPooled_embeddings.pkl
+    max_pooled = embedder.pool_embeddings(residue_embeddings, 'max')
 
     with open(os.path.join(output_dir, "maxPooled_embeddings.pkl"), "wb") as f:
         pickle.dump(max_pooled, f)
 
-    #Prepare t-SNE inputs for mean pooling
+    # t-SNE of the mean-pooled space. coords_mean follows the order of accessions_mean and
+    # is reused below for the family-coloured version, so both figures share a projection
+    accessions_mean = list(mean_pooled.keys())
+    mean_vectors = np.vstack([mean_pooled[a] for a in accessions_mean])
 
-    prot_ids_mean = list(mean_pooled.keys())
-
-    #Stack mean pooling arrays into a 2D array
-
-    mean_pools = np.vstack([mean_pooled[p] for p in prot_ids_mean])
-
-    #Create a t-SNE object and run algorithm
-
-    tsne_mean = TSNE(n_components = 2, random_state = 42)
-
-    coords_mean = tsne_mean.fit_transform(mean_pools)
-
-    #Plot the t-SNE for the mean pooling
+    tsne_mean = TSNE(n_components=2, random_state=42)
+    coords_mean = tsne_mean.fit_transform(mean_vectors)
 
     plt.figure(figsize=(7, 6))
     plt.scatter(coords_mean[:, 0], coords_mean[:, 1])
@@ -321,15 +198,12 @@ def main():
     plt.savefig(os.path.join(output_dir, "meanPooled_viz.png"), dpi=150, bbox_inches="tight")
     plt.close()
 
-    #Prepare inputs for max pooling t-SNE
+    # Same again for the max-pooled space
+    accessions_max = max_pooled.keys()
+    max_vectors = np.vstack([max_pooled[a] for a in accessions_max])
 
-    prot_ids_max = max_pooled.keys()
-
-    max_pools = np.vstack([max_pooled[p] for p in prot_ids_max])
-
-    tsne_max = TSNE(n_components = 2, random_state = 42)
-
-    coords_max = tsne_max.fit_transform(max_pools)
+    tsne_max = TSNE(n_components=2, random_state=42)
+    coords_max = tsne_max.fit_transform(max_vectors)
 
     plt.figure(figsize=(7, 6))
     plt.scatter(coords_max[:, 0], coords_max[:, 1])
@@ -339,32 +213,25 @@ def main():
     plt.savefig(os.path.join(output_dir, "maxPooled_viz.png"), dpi=150, bbox_inches="tight")
     plt.close()
 
-    #Calculate the silhouette scores for the mean pooled and max pooled dictionaries
-
-    mean_scores = esm.calculate_silhouette_score(protein_family, mean_pooled)
-
-    max_scores = esm.calculate_silhouette_score(protein_family, max_pooled)
-
-    #Save each DataFrame as a CSV in the output folder
+    mean_scores = embedder.calculate_silhouette_scores(family_path, mean_pooled)
+    max_scores = embedder.calculate_silhouette_scores(family_path, max_pooled)
 
     mean_scores.to_csv(os.path.join(output_dir, "meanPooled_silhouette.csv"), index=False)
-
     max_scores.to_csv(os.path.join(output_dir, "maxPooled_silhouette.csv"), index=False)
 
-    #Look up each protein's family (two proteins get a combined label)
+    # Collapse the multi-label kinases into one combined label ("AGC + CMGC") so that every
+    # protein contributes exactly one point to the legend
+    family_table = pd.read_csv(family_path)
+    family_of = family_table.groupby("protid")["family"].apply(
+        lambda fams: " + ".join(sorted(fams))).to_dict()
 
-    family_df = pd.read_csv(protein_family)
-    family_of = family_df.groupby("protid")["family"].apply(lambda f: " + ".join(sorted(f))).to_dict()
+    families_mean = [family_of[a] for a in accessions_mean]
 
-    #Mean pooling: reuse coords_mean, whose rows follow prot_ids_mean
-    fams_mean = [family_of[p] for p in prot_ids_mean]
+    plt.figure(figsize=(8, 6))
 
-    plt.figure(figsize=(8,6))
-
-    for fam in sorted(set(fams_mean)):
-
-        idx = [i for i, f in enumerate(fams_mean) if f == fam]
-        plt.scatter(coords_mean[idx, 0], coords_mean[idx, 1], label=fam)
+    for family in sorted(set(families_mean)):
+        points = [i for i, f in enumerate(families_mean) if f == family]
+        plt.scatter(coords_mean[points, 0], coords_mean[points, 1], label=family)
 
     plt.title("t-SNE of mean-pooled ESM2 embeddings, colored by family")
     plt.xlabel("t-SNE 1")
@@ -373,15 +240,13 @@ def main():
     plt.savefig(os.path.join(output_dir, "meanPooled_viz_family.png"), dpi=150, bbox_inches="tight")
     plt.close()
 
-    # Max pooling: same steps with coords_max and prot_ids_max
+    families_max = [family_of[a] for a in accessions_max]
 
-    fams_max = [family_of[p] for p in prot_ids_max]
+    plt.figure(figsize=(8, 6))
 
-    plt.figure(figsize=(8,6))
-    for fam in sorted(set(fams_max)):
-
-        idx = [i for i, f in enumerate(fams_max) if f == fam]
-        plt.scatter(coords_max[idx, 0], coords_max[idx, 1], label=fam)
+    for family in sorted(set(families_max)):
+        points = [i for i, f in enumerate(families_max) if f == family]
+        plt.scatter(coords_max[points, 0], coords_max[points, 1], label=family)
 
     plt.title("t-SNE of max-pooled ESM2 embeddings, colored by family")
     plt.xlabel("t-SNE 1")
@@ -392,5 +257,4 @@ def main():
 
 
 if __name__ == "__main__":
-
     main()
